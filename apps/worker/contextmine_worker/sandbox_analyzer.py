@@ -327,12 +327,13 @@ async def analyze(request: SandboxAnalysisRequest, workspace: Path) -> SandboxAn
 
     joern_status = "disabled"
     joern_error = ""
-    if shutil.which("joern-parse"):
+    joern_parse = shutil.which("joern-parse")
+    if joern_parse:
         (workspace / "result").mkdir(parents=True, exist_ok=True)
         cpg_path = workspace / "result" / "repository.cpg.bin"
         try:
             completed = subprocess.run(
-                ["joern-parse", str(repo_root), "--output", str(cpg_path)],
+                [joern_parse, str(repo_root), "--output", str(cpg_path)],
                 check=False,
                 capture_output=True,
                 text=True,

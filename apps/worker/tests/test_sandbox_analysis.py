@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import os
+import subprocess
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ import contextmine_worker.sandbox_analysis as sandbox_analysis
 import pytest
 from contextmine_worker.sandbox_analysis import (
     AnalyzedFile,
+    LspAnalysisResult,
     SandboxAnalysisRequest,
     SandboxAnalysisResult,
     SandboxArtifactManifest,
@@ -367,6 +370,98 @@ async def test_analyzer_refuses_root_execution(tmp_path: Path) -> None:
         pytest.raises(RuntimeError, match="refuses to run as root"),
     ):
         await analyze(_request(), tmp_path)
+
+
+def _fake_joern_parse(bin_dir: Path, script_body: str) -> Path:
+    bin_dir.mkdir()
+    binary = bin_dir / "joern-parse"
+    binary.write_text(f"#!/bin/sh\n{script_body}\n")
+    binary.chmod(0o755)
+    return binary
+
+
+async def _analyze_with_path(
+    request: SandboxAnalysisRequest, workspace: Path, path: str
+) -> tuple[SandboxAnalysisResult, MagicMock]:
+    from contextmine_worker import sandbox_analyzer
+
+    repo = MagicMock()
+    repo.head.commit.hexsha = "b" * 40
+    with (
+        patch.dict(os.environ, {"PATH": path}),
+        patch.object(sandbox_analyzer.os, "geteuid", return_value=1000),
+        patch.object(sandbox_analyzer.Repo, "clone_from", return_value=repo),
+        patch.object(sandbox_analyzer, "get_changed_files", return_value=([], [])),
+        patch.object(
+            sandbox_analyzer,
+            "_run_scip_analysis",
+            AsyncMock(return_value=({}, [], [], [], {})),
+        ),
+        patch.object(
+            sandbox_analyzer,
+            "_run_lsp_analysis",
+            AsyncMock(return_value=LspAnalysisResult(files_scanned=0, errors=[], symbols=[])),
+        ),
+        patch.object(sandbox_analyzer.subprocess, "run", wraps=subprocess.run) as run,
+    ):
+        result = await sandbox_analyzer.analyze(request, workspace)
+    return result, run
+
+
+@pytest.mark.anyio
+async def test_analyzer_executes_resolved_joern_parse_binary(tmp_path: Path) -> None:
+    binary = _fake_joern_parse(tmp_path / "bin", 'printf cpg > "$3"')
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    result, run = await _analyze_with_path(_request(), workspace, str(binary.parent))
+
+    assert result.joern_status == "ready"
+    assert result.joern_error == ""
+    run.assert_called_once()
+    command = run.call_args.args[0]
+    assert command[0] == str(binary)
+    assert command[1:] == [
+        str(workspace / "repository"),
+        "--output",
+        str(workspace / "result" / "repository.cpg.bin"),
+    ]
+    assert (workspace / "result" / "repository.cpg.bin").read_bytes() == b"cpg"
+
+
+@pytest.mark.anyio
+async def test_analyzer_reports_failed_joern_parse(tmp_path: Path) -> None:
+    _fake_joern_parse(tmp_path / "bin", "echo 'out of memory' >&2\nexit 3")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    result, _ = await _analyze_with_path(_request(), workspace, str(tmp_path / "bin"))
+
+    assert result.joern_status == "failed"
+    assert "out of memory" in result.joern_error
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("joern_required", "status", "error"),
+    [
+        (False, "disabled", ""),
+        (True, "failed", "joern-parse is not installed in the analyzer snapshot"),
+    ],
+)
+async def test_analyzer_without_joern_parse_on_path(
+    tmp_path: Path, joern_required: bool, status: str, error: str
+) -> None:
+    (tmp_path / "empty-bin").mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    request = _request().model_copy(update={"joern_required": joern_required})
+
+    result, run = await _analyze_with_path(request, workspace, str(tmp_path / "empty-bin"))
+
+    assert result.joern_status == status
+    assert result.joern_error == error
+    run.assert_not_called()
 
 
 @pytest.mark.anyio
